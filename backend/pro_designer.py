@@ -5,6 +5,7 @@ subprocess, validates strict OpenXML integrity, and self-heals on any error (up 
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import re
 import subprocess
@@ -78,16 +79,13 @@ def _extract_python_code(raw: str) -> str:
     return text
 
 
-def _get_pro_gemini_client(timeout_ms: int = 95_000):
+def _get_pro_gemini_client():
     key = get_gemini_api_key()
     if not key:
         return None
     from google import genai
 
-    try:
-        return genai.Client(api_key=key, http_options={"timeout": timeout_ms})
-    except Exception:
-        return genai.Client(api_key=key)
+    return genai.Client(api_key=key)
 
 
 def _stream_gemini_once(
@@ -102,6 +100,7 @@ def _stream_gemini_once(
         "system_instruction": PRO_SYSTEM_PROMPT,
         "input": prompt,
         "stream": True,
+        "timeout": 45.0,
     }
     if use_low_thinking:
         kwargs["generation_config"] = {"thinking_level": "low"}
@@ -113,8 +112,8 @@ def _stream_gemini_once(
 
     for event in stream:
         now = time.time()
-        if now - start_t > 150:
-            raise TimeoutError(f"{candidate} melebihi batas waktu 150 detik.")
+        if now - start_t > 85:
+            raise TimeoutError(f"{candidate} melebihi batas waktu 85 detik.")
 
         ev_type = getattr(event, "event_type", "")
         if ev_type == "step.start":
@@ -145,46 +144,64 @@ def _stream_gemini_once(
     return _extract_python_code(full_text)
 
 
+def _run_with_hard_timeout(fn, timeout_sec: float):
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(fn)
+    try:
+        return future.result(timeout=timeout_sec)
+    except concurrent.futures.TimeoutError as exc:
+        future.cancel()
+        raise TimeoutError(f"Koneksi ke Gemini melebihi batas waktu {int(timeout_sec)} detik.") from exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _call_gemini_code(
     prompt: str,
     preferred_model: str,
     progress_cb: Callable[[str], None] | None = None,
 ) -> tuple[str, str]:
-    client = _get_pro_gemini_client(timeout_ms=90_000)
+    client = _get_pro_gemini_client()
     if client is None:
         raise RuntimeError("GEMINI_API_KEY belum terpasang. Pasang API Key di menu Pengaturan AI untuk memakai Mode Pro.")
 
+    # Fallback strictly toward faster/more-available models (never upward into a congested heavy model)
     pro_order = [preferred_model] + [
-        m for m in ("gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.5-flash-lite")
+        m for m in ("gemini-4-argon", "gemini-4-hydrogen", "gemini-3.5-flash-lite")
         if m != preferred_model
     ]
     last_exc: Exception | None = None
     for idx, candidate in enumerate(pro_order):
         if progress_cb:
             if idx == 0:
-                progress_cb(f"Menghubungi {candidate} (streaming + fast thinking)...")
+                progress_cb(f"Menghubungi {candidate} (streaming, batas 90 dtk)...")
             else:
-                progress_cb(f"Model sebelumnya padat/lambat, beralih otomatis ke {candidate}...")
+                progress_cb(f"Model sebelumnya padat/timeout, beralih otomatis ke {candidate}...")
         try:
-            code = _stream_gemini_once(
-                client=client,
-                candidate=candidate,
-                prompt=prompt,
-                use_low_thinking=True,
-                progress_cb=progress_cb,
+            code = _run_with_hard_timeout(
+                lambda c=candidate: _stream_gemini_once(
+                    client=client,
+                    candidate=c,
+                    prompt=prompt,
+                    use_low_thinking=True,
+                    progress_cb=progress_cb,
+                ),
+                timeout_sec=90.0,
             )
             return code, candidate
         except Exception as exc:
             msg_low = str(exc).lower()
-            # If model doesn't accept thinking_level, retry once without thinking_level
             if "thinking" in msg_low and ("invalid" in msg_low or "unsupported" in msg_low or "400" in msg_low):
                 try:
-                    code = _stream_gemini_once(
-                        client=client,
-                        candidate=candidate,
-                        prompt=prompt,
-                        use_low_thinking=False,
-                        progress_cb=progress_cb,
+                    code = _run_with_hard_timeout(
+                        lambda c=candidate: _stream_gemini_once(
+                            client=client,
+                            candidate=c,
+                            prompt=prompt,
+                            use_low_thinking=False,
+                            progress_cb=progress_cb,
+                        ),
+                        timeout_sec=90.0,
                     )
                     return code, candidate
                 except Exception as exc2:
