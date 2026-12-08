@@ -122,6 +122,34 @@ export async function exportPptx(params: {
   return { blob, filename };
 }
 
+async function pollProJob<T>(
+  jobId: string,
+  onProgress?: (stage: string, elapsedSeconds: number) => void,
+  signal?: AbortSignal
+): Promise<T> {
+  while (true) {
+    if (signal?.aborted) {
+      throw new Error("Proses dibatalkan oleh pengguna.");
+    }
+    const res = await fetch(`/api/pro/jobs/${encodeURIComponent(jobId)}`, { signal });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: "Gagal memeriksa status proses." }));
+      throw new Error(err.detail || "Gagal memeriksa status proses.");
+    }
+    const data = await res.json();
+    if (onProgress) {
+      onProgress(data.stage || "Memproses...", Number(data.elapsed_seconds || 0));
+    }
+    if (data.status === "done" && data.result) {
+      return data.result as T;
+    }
+    if (data.status === "error") {
+      throw new Error(data.error || "Mode Pro gagal memproses presentasi.");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+}
+
 export async function proGenerate(params: {
   file: File;
   prompt: string;
@@ -130,6 +158,8 @@ export async function proGenerate(params: {
   accentColor?: string;
   companyName?: string;
   logoBase64?: string;
+  onProgress?: (stage: string, elapsedSeconds: number) => void;
+  signal?: AbortSignal;
 }): Promise<ProGenerateResponse> {
   const form = new FormData();
   form.append("file", params.file);
@@ -143,12 +173,18 @@ export async function proGenerate(params: {
   const res = await fetch("/api/pro/generate", {
     method: "POST",
     body: form,
+    signal: params.signal,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: "Mode Pro gagal menyusun presentasi." }));
     throw new Error(err.detail || "Mode Pro gagal menyusun presentasi.");
   }
-  return res.json();
+  const job = await res.json();
+  if (job.job_id) {
+    params.onProgress?.(job.stage || "Memulai Mode Pro...", 0);
+    return pollProJob<ProGenerateResponse>(job.job_id, params.onProgress, params.signal);
+  }
+  return job as ProGenerateResponse;
 }
 
 export async function proRevise(params: {
@@ -158,6 +194,8 @@ export async function proRevise(params: {
   accentColor?: string;
   companyName?: string;
   logoBase64?: string;
+  onProgress?: (stage: string, elapsedSeconds: number) => void;
+  signal?: AbortSignal;
 }): Promise<{
   deck_title: string;
   model_used: string;
@@ -175,12 +213,18 @@ export async function proRevise(params: {
       company_name: params.companyName || null,
       logo_base64: params.logoBase64 || null,
     }),
+    signal: params.signal,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: "Gagal merevisi slide Mode Pro." }));
     throw new Error(err.detail || "Gagal merevisi slide Mode Pro.");
   }
-  return res.json();
+  const job = await res.json();
+  if (job.job_id) {
+    params.onProgress?.(job.stage || "Memproses revisi...", 0);
+    return pollProJob(job.job_id, params.onProgress, params.signal);
+  }
+  return job;
 }
 
 export async function proRetheme(params: {

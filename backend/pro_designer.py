@@ -13,10 +13,10 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from ai_planner import _candidate_models, _get_gemini_client, _is_transient_error, _language_instruction
-from config import get_gemini_api_key, get_gemini_model
+from ai_planner import _is_transient_error, _language_instruction
+from config import get_gemini_api_key
 from pptx_parser import parse_pptx_bytes
 from raker_kit import validate_pptx_ooxml
 
@@ -77,18 +77,38 @@ def _extract_python_code(raw: str) -> str:
     return text
 
 
-def _call_gemini_code(prompt: str, preferred_model: str) -> tuple[str, str]:
-    client = _get_gemini_client()
+def _get_pro_gemini_client(timeout_ms: int = 95_000):
+    key = get_gemini_api_key()
+    if not key:
+        return None
+    from google import genai
+
+    try:
+        return genai.Client(api_key=key, http_options={"timeout": timeout_ms})
+    except Exception:
+        return genai.Client(api_key=key)
+
+
+def _call_gemini_code(
+    prompt: str,
+    preferred_model: str,
+    progress_cb: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    client = _get_pro_gemini_client(timeout_ms=95_000)
     if client is None:
         raise RuntimeError("GEMINI_API_KEY belum terpasang. Pasang API Key di menu Pengaturan AI untuk memakai Mode Pro.")
 
-    # Prefer Gemini 4 Neon for Mode Pro unless user specifically selected another model, with automatic 503 fallback
     pro_order = [preferred_model] + [
         m for m in ("gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.5-flash-lite")
         if m != preferred_model
     ]
     last_exc: Exception | None = None
-    for candidate in pro_order:
+    for idx, candidate in enumerate(pro_order):
+        if progress_cb:
+            if idx == 0:
+                progress_cb(f"Menghubungi {candidate} untuk merancang desain & kode slide kustom...")
+            else:
+                progress_cb(f"Model sebelumnya padat/lambat, beralih otomatis ke {candidate}...")
         try:
             interaction = client.interactions.create(
                 model=candidate,
@@ -101,10 +121,14 @@ def _call_gemini_code(prompt: str, preferred_model: str) -> tuple[str, str]:
             return _extract_python_code(txt), candidate
         except Exception as exc:
             last_exc = exc
-            if _is_transient_error(exc):
+            msg_low = str(exc).lower()
+            is_retryable = _is_transient_error(exc) or any(
+                k in msg_low for k in ("timeout", "timed out", "deadline", "readtimeout", "connecttimeout")
+            )
+            if is_retryable:
                 continue
             raise
-    raise RuntimeError(f"Semua model Gemini sedang padat: {last_exc}")
+    raise RuntimeError(f"Semua model Gemini sedang padat atau timeout: {last_exc}")
 
 
 def _execute_pro_script(
@@ -210,6 +234,7 @@ def generate_pro_deck(
     logo_base64: str | None = None,
     preferred_model: str | None = None,
     session_id: str | None = None,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> ProDeckResult:
     if not get_gemini_api_key():
         raise RuntimeError("Mode Pro membutuhkan Gemini API Key. Silakan pasang API Key Anda lewat tombol Pengaturan AI di kanan atas.")
@@ -235,11 +260,13 @@ def generate_pro_deck(
         "Tulis kode Python `def build_presentation(deck):` lengkap sekarang."
     )
 
-    code, used_model = _call_gemini_code(prompt, model_choice)
+    code, used_model = _call_gemini_code(prompt, model_choice, progress_cb=progress_cb)
 
     # Execute with up to 2 automatic self-healing retries
     last_err = ""
     for attempt in range(3):
+        if progress_cb:
+            progress_cb(f"Menjalankan skrip desain ({used_model}) & memvalidasi OpenXML...")
         ok, info = _execute_pro_script(
             script_code=code,
             out_path=out_path,
@@ -250,6 +277,8 @@ def generate_pro_deck(
             logo_base64=logo_base64,
         )
         if ok:
+            if progress_cb:
+                progress_cb("Menyusun ringkasan slide hasil generate...")
             deck_title, summaries = _summarize_generated_pptx(out_path, filename)
             msg = (
                 f"Presentasi Pro selesai dirancang oleh {used_model} ({len(summaries)} slide, lolos validasi OpenXML). "
@@ -266,13 +295,15 @@ def generate_pro_deck(
             )
         last_err = info
         if attempt < 2:
+            if progress_cb:
+                progress_cb(f"Memperbaiki error skrip secara otomatis (self-healing {attempt + 1}/2)...")
             fix_prompt = (
                 f"Kode Python `build_presentation(deck)` yang Anda tulis mengalami error saat dijalankan:\n\n"
                 f"ERROR:\n{last_err}\n\n"
                 f"KODE SEBELUMNYA:\n```python\n{code}\n```\n\n"
                 "Perbaiki error tersebut dan kembalikan kode Python `def build_presentation(deck):` yang lengkap dan bebas error."
             )
-            code, used_model = _call_gemini_code(fix_prompt, used_model)
+            code, used_model = _call_gemini_code(fix_prompt, used_model, progress_cb=progress_cb)
 
     raise RuntimeError(f"Mode Pro gagal mengeksekusi kode slide setelah 3 percobaan: {last_err}")
 
@@ -288,6 +319,7 @@ def revise_pro_deck(
     company_name: str | None = None,
     logo_base64: str | None = None,
     preferred_model: str | None = None,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> ProDeckResult:
     out_path = PRO_OUTPUT_DIR / f"{session_id}.pptx"
     model_choice = preferred_model or "gemini-4-neon"
@@ -302,10 +334,12 @@ def revise_pro_deck(
         "Kembalikan kode Python `def build_presentation(deck):` lengkap yang sudah diperbarui."
     )
 
-    code, used_model = _call_gemini_code(prompt, model_choice)
+    code, used_model = _call_gemini_code(prompt, model_choice, progress_cb=progress_cb)
 
     last_err = ""
     for attempt in range(3):
+        if progress_cb:
+            progress_cb(f"Menjalankan skrip revisi ({used_model}) & memvalidasi OpenXML...")
         ok, info = _execute_pro_script(
             script_code=code,
             out_path=out_path,
@@ -328,12 +362,14 @@ def revise_pro_deck(
             )
         last_err = info
         if attempt < 2:
+            if progress_cb:
+                progress_cb(f"Memperbaiki error revisi secara otomatis (self-healing {attempt + 1}/2)...")
             fix_prompt = (
                 f"Kode revisi mengalami error:\n{last_err}\n\n"
                 f"KODE:\n```python\n{code}\n```\n\n"
                 "Perbaiki dan kembalikan kode Python `def build_presentation(deck):` yang lengkap."
             )
-            code, used_model = _call_gemini_code(fix_prompt, used_model)
+            code, used_model = _call_gemini_code(fix_prompt, used_model, progress_cb=progress_cb)
 
     raise RuntimeError(f"Revisi Pro gagal dieksekusi: {last_err}")
 

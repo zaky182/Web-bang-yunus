@@ -18,6 +18,9 @@ interface SimpleProStudioProps {
   file: File | null;
   onSelectFile: (file: File | null) => void;
   isLoadingPro: boolean;
+  proStage: string;
+  proElapsed: number;
+  onCancelPro: () => void;
   isLoadingFast: boolean;
   error: string | null;
   geminiConfigured: boolean;
@@ -73,6 +76,9 @@ export const SimpleProStudio: React.FC<SimpleProStudioProps> = ({
   file,
   onSelectFile,
   isLoadingPro,
+  proStage,
+  proElapsed,
+  onCancelPro,
   isLoadingFast,
   error,
   geminiConfigured,
@@ -374,14 +380,25 @@ export const SimpleProStudio: React.FC<SimpleProStudioProps> = ({
           </div>
         )}
 
-        {/* Loading State Banner */}
+        {/* Loading State Banner with Live Stage & Elapsed Timer */}
         {isLoadingPro && (
-          <div className="rounded-xl border border-brand/20 bg-brand/[0.04] px-4 py-3.5 text-xs text-ink">
-            <div className="font-semibold">Mode Pro (Gemini 4 Neon) sedang merancang slide kustom...</div>
-            <p className="mt-1 text-muted">
-              AI sedang membaca data, menulis tata letak khusus tiap slide (tabel, grafik native, KPI, timeline),
-              dan memvalidasi OpenXML secara otomatis (±20–45 detik).
-            </p>
+          <div className="flex flex-col gap-2 rounded-xl border border-brand/25 bg-brand/[0.04] px-4 py-3.5 text-xs text-ink sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <div className="flex items-center gap-2 font-semibold">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-brand" />
+                <span>{proStage || "Mode Pro sedang merancang slide kustom..."}</span>
+              </div>
+              <p className="mt-1 text-muted tabular-nums">
+                Waktu berjalan: <strong>{proElapsed} detik</strong> · Berjalan di background (anti-timeout Dokploy)
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onCancelPro}
+              className="shrink-0 rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-semibold text-ink hover:border-red-400 hover:text-red-700"
+            >
+              Batalkan
+            </button>
           </div>
         )}
 

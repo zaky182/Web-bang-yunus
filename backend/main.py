@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -42,9 +44,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# In-memory session storage for internal/personal usage (keeps last 25 sessions)
+# In-memory session & job storage (keeps last 25 sessions / 40 jobs)
 SESSIONS: Dict[str, ParsedWorkbook | ParsedPresentation] = {}
 PRO_SESSIONS: Dict[str, dict] = {}
+PRO_JOBS: Dict[str, dict] = {}
 MAX_SESSIONS = 25
 
 
@@ -241,6 +244,22 @@ class ProRethemeRequest(BaseModel):
     logo_base64: Optional[str] = None
 
 
+@app.get("/api/pro/jobs/{job_id}")
+async def pro_job_status(job_id: str):
+    job = PRO_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job tidak ditemukan atau server baru saja restart.")
+    elapsed = int(round((job.get("finished_at") or time.time()) - job["started_at"]))
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "stage": job["stage"],
+        "elapsed_seconds": elapsed,
+        "result": job.get("result"),
+        "error": job.get("error"),
+    }
+
+
 @app.post("/api/pro/generate")
 async def pro_generate(
     file: UploadFile = File(...),
@@ -251,6 +270,12 @@ async def pro_generate(
     company_name: str = Form(""),
     logo_base64: str = Form(""),
 ):
+    if not get_gemini_api_key():
+        raise HTTPException(
+            status_code=400,
+            detail="Mode Pro membutuhkan Gemini API Key. Pasang API Key lewat tombol Pengaturan AI di kanan atas.",
+        )
+
     filename = file.filename or "document.xlsx"
     lower_name = filename.lower()
     is_excel = lower_name.endswith((".xlsx", ".xlsm"))
@@ -279,46 +304,76 @@ async def pro_generate(
         raise HTTPException(status_code=422, detail=f"Gagal membaca file: {exc}") from exc
 
     dossier = parsed.to_ai_dossier()
-    try:
-        result = generate_pro_deck(
-            source_dossier=dossier,
-            filename=filename,
-            user_prompt=prompt,
-            language=language,
-            theme_id=theme_id,
-            accent_color=accent_color or None,
-            company_name=company_name or None,
-            logo_base64=logo_base64 or None,
-            preferred_model=get_gemini_model() if get_gemini_model() == "gemini-4-neon" else "gemini-4-neon",
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    job_id = uuid.uuid4().hex[:12]
+    preferred_model = get_gemini_model() or "gemini-4-neon"
 
-    if len(PRO_SESSIONS) >= MAX_SESSIONS:
-        oldest = next(iter(PRO_SESSIONS))
-        del PRO_SESSIONS[oldest]
+    if len(PRO_JOBS) >= 40:
+        del PRO_JOBS[next(iter(PRO_JOBS))]
 
-    PRO_SESSIONS[result.session_id] = {
-        "source_dossier": dossier,
-        "filename": filename,
-        "source_type": source_type,
-        "script_code": result.script_code,
-        "pptx_path": result.pptx_path,
-        "deck_title": result.deck_title,
-        "theme_id": theme_id,
-        "accent_color": accent_color or None,
-        "company_name": company_name or None,
-        "logo_base64": logo_base64 or None,
+    PRO_JOBS[job_id] = {
+        "status": "running",
+        "stage": f"Data diekstrak dari {filename}. Memulai Mode Pro ({preferred_model})...",
+        "started_at": time.time(),
+        "finished_at": None,
+        "result": None,
+        "error": None,
     }
 
+    def _worker():
+        def on_progress(msg: str):
+            PRO_JOBS[job_id]["stage"] = msg
+
+        try:
+            result = generate_pro_deck(
+                source_dossier=dossier,
+                filename=filename,
+                user_prompt=prompt,
+                language=language,
+                theme_id=theme_id,
+                accent_color=accent_color or None,
+                company_name=company_name or None,
+                logo_base64=logo_base64 or None,
+                preferred_model=preferred_model,
+                progress_cb=on_progress,
+            )
+            if len(PRO_SESSIONS) >= MAX_SESSIONS:
+                del PRO_SESSIONS[next(iter(PRO_SESSIONS))]
+
+            PRO_SESSIONS[result.session_id] = {
+                "source_dossier": dossier,
+                "filename": filename,
+                "source_type": source_type,
+                "script_code": result.script_code,
+                "pptx_path": result.pptx_path,
+                "deck_title": result.deck_title,
+                "theme_id": theme_id,
+                "accent_color": accent_color or None,
+                "company_name": company_name or None,
+                "logo_base64": logo_base64 or None,
+            }
+            PRO_JOBS[job_id]["result"] = {
+                "session_id": result.session_id,
+                "filename": filename,
+                "source_type": source_type,
+                "deck_title": result.deck_title,
+                "model_used": result.model_used,
+                "slides": result.slides_summary,
+                "assistant_message": result.assistant_message,
+            }
+            PRO_JOBS[job_id]["stage"] = "Selesai!"
+            PRO_JOBS[job_id]["status"] = "done"
+        except Exception as exc:
+            PRO_JOBS[job_id]["error"] = str(exc)
+            PRO_JOBS[job_id]["stage"] = "Gagal memproses presentasi."
+            PRO_JOBS[job_id]["status"] = "error"
+        finally:
+            PRO_JOBS[job_id]["finished_at"] = time.time()
+
+    threading.Thread(target=_worker, daemon=True).start()
     return {
-        "session_id": result.session_id,
-        "filename": filename,
-        "source_type": source_type,
-        "deck_title": result.deck_title,
-        "model_used": result.model_used,
-        "slides": result.slides_summary,
-        "assistant_message": result.assistant_message,
+        "job_id": job_id,
+        "status": "running",
+        "stage": PRO_JOBS[job_id]["stage"],
     }
 
 
@@ -328,31 +383,63 @@ async def pro_revise(req: ProReviseRequest):
     if not sess:
         raise HTTPException(status_code=404, detail="Sesi Mode Pro sudah kedaluwarsa. Silakan upload ulang file.")
 
-    try:
-        result = revise_pro_deck(
-            session_id=req.session_id,
-            source_dossier=sess["source_dossier"],
-            filename=sess["filename"],
-            current_code=sess["script_code"],
-            instruction=req.instruction,
-            theme_id=req.theme_id or sess["theme_id"],
-            accent_color=req.accent_color if req.accent_color is not None else sess["accent_color"],
-            company_name=req.company_name if req.company_name is not None else sess["company_name"],
-            logo_base64=req.logo_base64 if req.logo_base64 is not None else sess["logo_base64"],
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    job_id = uuid.uuid4().hex[:12]
+    preferred_model = get_gemini_model() or "gemini-4-neon"
+    if len(PRO_JOBS) >= 40:
+        del PRO_JOBS[next(iter(PRO_JOBS))]
 
-    sess["script_code"] = result.script_code
-    sess["pptx_path"] = result.pptx_path
-    sess["deck_title"] = result.deck_title
-    sess["theme_id"] = req.theme_id or sess["theme_id"]
+    PRO_JOBS[job_id] = {
+        "status": "running",
+        "stage": f"Mengirim permintaan revisi ke {preferred_model}...",
+        "started_at": time.time(),
+        "finished_at": None,
+        "result": None,
+        "error": None,
+    }
 
+    def _worker():
+        def on_progress(msg: str):
+            PRO_JOBS[job_id]["stage"] = msg
+
+        try:
+            result = revise_pro_deck(
+                session_id=req.session_id,
+                source_dossier=sess["source_dossier"],
+                filename=sess["filename"],
+                current_code=sess["script_code"],
+                instruction=req.instruction,
+                theme_id=req.theme_id or sess["theme_id"],
+                accent_color=req.accent_color if req.accent_color is not None else sess["accent_color"],
+                company_name=req.company_name if req.company_name is not None else sess["company_name"],
+                logo_base64=req.logo_base64 if req.logo_base64 is not None else sess["logo_base64"],
+                preferred_model=preferred_model,
+                progress_cb=on_progress,
+            )
+            sess["script_code"] = result.script_code
+            sess["pptx_path"] = result.pptx_path
+            sess["deck_title"] = result.deck_title
+            sess["theme_id"] = req.theme_id or sess["theme_id"]
+
+            PRO_JOBS[job_id]["result"] = {
+                "deck_title": result.deck_title,
+                "model_used": result.model_used,
+                "slides": result.slides_summary,
+                "assistant_message": result.assistant_message,
+            }
+            PRO_JOBS[job_id]["stage"] = "Revisi selesai!"
+            PRO_JOBS[job_id]["status"] = "done"
+        except Exception as exc:
+            PRO_JOBS[job_id]["error"] = str(exc)
+            PRO_JOBS[job_id]["stage"] = "Revisi gagal."
+            PRO_JOBS[job_id]["status"] = "error"
+        finally:
+            PRO_JOBS[job_id]["finished_at"] = time.time()
+
+    threading.Thread(target=_worker, daemon=True).start()
     return {
-        "deck_title": result.deck_title,
-        "model_used": result.model_used,
-        "slides": result.slides_summary,
-        "assistant_message": result.assistant_message,
+        "job_id": job_id,
+        "status": "running",
+        "stage": PRO_JOBS[job_id]["stage"],
     }
 
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   analyzeExcel,
   clearAiSettings,
@@ -96,6 +96,9 @@ export default function App() {
   const [proSlides, setProSlides] = useState<ProSlideSummary[]>([]);
   const [proChat, setProChat] = useState<ChatMessage[]>([]);
   const [isLoadingPro, setIsLoadingPro] = useState(false);
+  const [proStage, setProStage] = useState("");
+  const [proElapsed, setProElapsed] = useState(0);
+  const proAbortRef = useRef<AbortController | null>(null);
   const [isProRevising, setIsProRevising] = useState(false);
   const [isProRetheming, setIsProRetheming] = useState(false);
   const [isProDownloading, setIsProDownloading] = useState(false);
@@ -151,10 +154,22 @@ export default function App() {
   };
 
   // --- Mode Pro Handlers ---
+  const handleCancelPro = () => {
+    proAbortRef.current?.abort();
+    proAbortRef.current = null;
+    setIsLoadingPro(false);
+    setProStage("");
+    setProElapsed(0);
+  };
+
   const handleRunPro = async () => {
     if (!file) return;
     setError(null);
+    setProStage("Mengunggah & mengekstrak data file...");
+    setProElapsed(0);
     setIsLoadingPro(true);
+    const controller = new AbortController();
+    proAbortRef.current = controller;
     try {
       const res = await proGenerate({
         file,
@@ -164,6 +179,11 @@ export default function App() {
         accentColor: accentColor || undefined,
         companyName: companyName || undefined,
         logoBase64: logoBase64 || undefined,
+        signal: controller.signal,
+        onProgress: (stage, elapsed) => {
+          setProStage(stage);
+          setProElapsed(elapsed);
+        },
       });
       setProSessionId(res.session_id);
       setProFilename(res.filename);
@@ -174,8 +194,11 @@ export default function App() {
       setProChat([{ role: "assistant", content: res.assistant_message }]);
       setView("pro_result");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Mode Pro gagal membuat presentasi.");
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : "Mode Pro gagal membuat presentasi.");
+      }
     } finally {
+      proAbortRef.current = null;
       setIsLoadingPro(false);
     }
   };
@@ -385,6 +408,9 @@ export default function App() {
           file={file}
           onSelectFile={setFile}
           isLoadingPro={isLoadingPro}
+          proStage={proStage}
+          proElapsed={proElapsed}
+          onCancelPro={handleCancelPro}
           isLoadingFast={isLoadingFast}
           error={error}
           geminiConfigured={geminiConfigured}
