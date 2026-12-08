@@ -1,0 +1,9 @@
+backend/.env
+backend/.venv
+backend/__pycache__
+backend/.pro_outputs
+frontend/node_modules
+frontend/dist
+.git
+.gitignore
+*.log
