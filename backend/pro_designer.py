@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,12 +90,67 @@ def _get_pro_gemini_client(timeout_ms: int = 95_000):
         return genai.Client(api_key=key)
 
 
+def _stream_gemini_once(
+    client,
+    candidate: str,
+    prompt: str,
+    use_low_thinking: bool,
+    progress_cb: Callable[[str], None] | None = None,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "model": candidate,
+        "system_instruction": PRO_SYSTEM_PROMPT,
+        "input": prompt,
+        "stream": True,
+    }
+    if use_low_thinking:
+        kwargs["generation_config"] = {"thinking_level": "low"}
+
+    stream = client.interactions.create(**kwargs)
+    chunks: list[str] = []
+    start_t = time.time()
+    last_report = 0.0
+
+    for event in stream:
+        now = time.time()
+        if now - start_t > 150:
+            raise TimeoutError(f"{candidate} melebihi batas waktu 150 detik.")
+
+        ev_type = getattr(event, "event_type", "")
+        if ev_type == "step.start":
+            step_obj = getattr(event, "step", None)
+            if getattr(step_obj, "type", "") == "thought" and progress_cb:
+                progress_cb(f"{candidate} sedang merencanakan struktur & layout slide...")
+        elif ev_type == "step.delta":
+            delta = getattr(event, "delta", None)
+            if getattr(delta, "type", "") == "text" and getattr(delta, "text", None):
+                chunks.append(delta.text)
+                if progress_cb and (now - last_report >= 0.8):
+                    last_report = now
+                    joined = "".join(chunks)
+                    slides_done = (
+                        joined.count("add_cover_slide(")
+                        + joined.count("add_content_slide(")
+                        + joined.count("add_closing_slide(")
+                    )
+                    kb = max(1, len(joined) // 1024)
+                    if slides_done > 0:
+                        progress_cb(f"{candidate} sedang menulis kode desain... ({slides_done} slide, {kb} KB)")
+                    else:
+                        progress_cb(f"{candidate} sedang menulis kode desain... ({kb} KB)")
+
+    full_text = "".join(chunks).strip()
+    if not full_text:
+        raise RuntimeError(f"{candidate} tidak mengembalikan kode Python.")
+    return _extract_python_code(full_text)
+
+
 def _call_gemini_code(
     prompt: str,
     preferred_model: str,
     progress_cb: Callable[[str], None] | None = None,
 ) -> tuple[str, str]:
-    client = _get_pro_gemini_client(timeout_ms=95_000)
+    client = _get_pro_gemini_client(timeout_ms=90_000)
     if client is None:
         raise RuntimeError("GEMINI_API_KEY belum terpasang. Pasang API Key di menu Pengaturan AI untuk memakai Mode Pro.")
 
@@ -106,24 +162,38 @@ def _call_gemini_code(
     for idx, candidate in enumerate(pro_order):
         if progress_cb:
             if idx == 0:
-                progress_cb(f"Menghubungi {candidate} untuk merancang desain & kode slide kustom...")
+                progress_cb(f"Menghubungi {candidate} (streaming + fast thinking)...")
             else:
                 progress_cb(f"Model sebelumnya padat/lambat, beralih otomatis ke {candidate}...")
         try:
-            interaction = client.interactions.create(
-                model=candidate,
-                system_instruction=PRO_SYSTEM_PROMPT,
-                input=prompt,
+            code = _stream_gemini_once(
+                client=client,
+                candidate=candidate,
+                prompt=prompt,
+                use_low_thinking=True,
+                progress_cb=progress_cb,
             )
-            txt = interaction.output_text
-            if not txt:
-                raise RuntimeError("Gemini tidak mengembalikan kode Python.")
-            return _extract_python_code(txt), candidate
+            return code, candidate
         except Exception as exc:
-            last_exc = exc
             msg_low = str(exc).lower()
+            # If model doesn't accept thinking_level, retry once without thinking_level
+            if "thinking" in msg_low and ("invalid" in msg_low or "unsupported" in msg_low or "400" in msg_low):
+                try:
+                    code = _stream_gemini_once(
+                        client=client,
+                        candidate=candidate,
+                        prompt=prompt,
+                        use_low_thinking=False,
+                        progress_cb=progress_cb,
+                    )
+                    return code, candidate
+                except Exception as exc2:
+                    exc = exc2
+                    msg_low = str(exc2).lower()
+
+            last_exc = exc
             is_retryable = _is_transient_error(exc) or any(
-                k in msg_low for k in ("timeout", "timed out", "deadline", "readtimeout", "connecttimeout")
+                k in msg_low for k in ("timeout", "timed out", "deadline", "readtimeout", "connecttimeout", "batas waktu")
             )
             if is_retryable:
                 continue
